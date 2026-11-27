@@ -333,6 +333,12 @@ void ApplyIpChange(const std::string& rawIp) {
     std::string ip = TrimAscii(rawIp);
 
     // 空文本或选中「自动」项 = 回到自动模式（跟随默认路由）：config.ini 里 ip 留空
+    // 下拉项文本是「IP  默认  WLAN」这种整串，直接送进来会过不了校验，先只取第一段
+    {
+        size_t sp = ip.find_first_of(" \t");
+        if (sp != std::string::npos) ip = TrimAscii(ip.substr(0, sp));
+    }
+
     if (ip.empty() || ip == kAutoIpLabel) {
         g_ipManual = false;
         g_config.ip.clear();
@@ -358,6 +364,7 @@ void ApplyIpChange(const std::string& rawIp) {
     g_config.ip = ip;
     g_statusPreview.clear();
     PersistConfig();                         // 持久化点 4/4
+    SetWindowTextA(GetDlgItem(hMainWnd, IDC_COMBO_IP), ip.c_str());  // 编辑框统一显示纯 IP
     UpdateQRCode();
     if (g_publicMode.load()) {
         // UpnpStart 内部会先用当前端口 UpnpStop 掉旧映射
