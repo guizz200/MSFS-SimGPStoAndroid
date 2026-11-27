@@ -9,7 +9,7 @@
 ## ✨ 功能特色
 
 - 📍 **模拟定位**：通过 Android 模拟位置提供者注入位置，支持最多 3 台手机同时连接
-- 🖥️ **电脑端可调**：数据刷新间隔（默认 50ms）、监听端口（默认 36666）均可自定义
+- 🖥️ **电脑端可调**：数据刷新间隔（默认 50ms）、监听端口（默认 36666）均可自定义；**本机 IP 可下拉选择或手动填写**，自动识别默认路由网卡，避免多网卡（WSL / Hyper-V / VPN）选错地址
 - 🎯 **平滑补偿**：手机端按可调频率（5~1000Hz，默认 25Hz）在真实帧之间做预测插值，航向/速度平滑系数可调，减少地图上的卡顿
 - 🪟 **状态悬浮窗**：半透明小卡片，显示状态、坐标、地速/空速、航向、高度与网络延迟，透明度可调，通知栏可一键开关
 - 🌐 **公网使用**：自动选择稳定的公网 IPv6；UPnP（IPv4 NAT）与 PCP（RFC 6887）自动尝试放行，路由器不支持时界面明确提示手动放行
@@ -26,6 +26,8 @@
 ## ❓ 常见问题
 
 - 📡 局域网连接：手机与电脑需在同一网络；Windows 防火墙需放行 UDP 36666
+- 🖧 界面显示的 IP 不对：电脑端下拉框里选带「默认」标记的那张网卡，或直接手工填写本机局域网 IP 后点「应用」；选「自动（跟随默认路由）」可恢复自动识别。二维码会用同一个 IP 重新生成
+- 💾 电脑端设置（IP / 端口 / 刷新间隔 / 公网开关）保存在 `%LOCALAPPDATA%\MSFS-SimConnect\config.ini`，删掉即恢复默认
 - 🌍 公网连接：需电脑有公网 IPv6；开启“公网使用”后程序自动尝试 UPnP/PCP 放行，若路由器不支持，请按界面提示在路由器后台手动放行 36666 端口
 - 🐢 位置卡顿：适当调低电脑端刷新间隔（如 50ms）或调高手机端注入频率
 
@@ -50,7 +52,16 @@ gradlew assembleDebug
 
 ### 🖥️ 电脑端
 
-需要 Visual Studio（C++ 工具链）+ MSFS SimConnect SDK（头文件与导入库，项目默认指向 `D:\MSFS SDK\SimConnect SDK`）。打开 `CPP/MSFSSimConnect/MSFSSimConnect.slnx` 以 Release x64 构建。UPnP 依赖（miniupnpc）已内置在 `CPP/MSFSSimConnect/ThirdParty/miniupnpc`，无需额外下载。
+需要 Visual Studio 2022（C++ 工具链，默认工具集 v143）或更高版本 + MSFS SimConnect SDK（头文件与导入库）。
+
+- 打开 `CPP/MSFSSimConnect/MSFSSimConnect.slnx`，以 **Release | x64** 构建（上游的 Win32 / Debug 配置本身不可用，未纳入本次维护）。
+- SDK 路径由 MSBuild 属性 `MSFSSimConnectSdkDir` 指定，默认 `C:\MSFS SDK\SimConnect SDK`，可用同名环境变量覆盖：
+  ```text
+  msbuild CPP\MSFSSimConnect\MSFSSimConnect.vcxproj /p:Configuration=Release /p:Platform=x64 /p:MSFSSimConnectSdkDir="你的 SDK 路径"
+  ```
+- 工具集默认 `v143`；若使用 VS 2026 想用 `v145`，追加 `/p:MSFSSimConnectToolset=v145`。
+- **exe 必须与 `SimConnect.dll` 放在同一目录**，否则进程会在进入主窗口前静默退出（隐式链接，无提示）。
+- UPnP 依赖（miniupnpc）已内置在 `CPP/MSFSSimConnect/ThirdParty/miniupnpc`，无需额外下载。
 
 
 
