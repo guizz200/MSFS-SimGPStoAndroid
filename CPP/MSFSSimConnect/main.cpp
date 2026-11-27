@@ -33,6 +33,8 @@
 #include "./ThirdParty/qrcodegen/qrcodegen.hpp"
 #include "upnp_mapping.h"
 #include "pcp_mapping.h"
+#include "netif.h"
+#include "config.h"
 #include "resource.h"
 
 #define IDC_EDIT_INTERVAL 1001
@@ -43,7 +45,12 @@
 #define IDC_LABEL_PORT    1006
 #define IDC_EDIT_PORT     1007
 #define IDC_BTN_APPLY_PORT 1008
+#define IDC_LABEL_IP       1009
+#define IDC_COMBO_IP       1010
+#define IDC_BTN_APPLY_IP   1011
+#define IDC_BTN_REFRESH_IP 1012
 #define WM_APP_PCP_UPDATE (WM_APP + 3)   // 与 pcp_mapping.cpp 中的定义保持一致
+#define WM_APP_UPNP_UPDATE (WM_APP + 4)  // 与 upnp_mapping.cpp 中的定义保持一致（原 WM_APP+3 与 PCP 撞车）
 
 #pragma comment(lib, "SimConnect.lib")
 #pragma comment(lib, "Ws2_32.lib")
@@ -82,6 +89,17 @@ std::atomic<int> g_serverGen{ 0 };
 // 公网使用开关（IPv6 显示 + 二维码 IPv6 + UPnP 映射）
 std::atomic<bool> g_publicMode{ false };
 
+// ---- 本机 IP 选择相关（SDS §5 / §6）----
+AppConfig g_config;                          // 与 config.ini 同步的配置副本
+std::string g_effectiveIp;                   // 实际用于二维码 / UPnP 的本机 IPv4；空 = 未检测到
+std::string g_publicIpv6;                    // 缓存的公网 IPv6，避免 WM_PAINT 每帧调用
+std::vector<NetAdapterInfo> g_ipCandidates;  // FillIpCombo 枚举结果，供下拉索引回查 IP
+std::string g_statusPreview;                 // 下拉预览文案（非空时附加到状态栏，提交时清除）
+// IP 是否为「手动指定」：false = 自动跟随默认路由（config.ini 里 ip= 留空）
+bool g_ipManual = false;
+// 下拉框第 0 项：回到自动模式
+const char kAutoIpLabel[] = "自动（跟随默认路由）";
+
 struct SIMDATA {
     double latitude;
     double longitude;
@@ -119,28 +137,21 @@ void EnableHighDPI() {
     SetProcessDPIAware();
 }
 
-std::string GetLocalIP() {
-    std::string ip = "127.0.0.1";
-    char hostname[256] = { 0 };
-    if (gethostname(hostname, sizeof(hostname)) != 0) return ip;
+// 去掉首尾空白：ComboBox 允许手填，用户输入可能带空格
+std::string TrimAscii(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
 
-    struct addrinfo hints = {};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    if (getaddrinfo(hostname, NULL, &hints, &res) == 0) {
-        for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-            struct sockaddr_in* addr = (struct sockaddr_in*)p->ai_addr;
-            char buf[INET_ADDRSTRLEN] = { 0 };
-            inet_ntop(AF_INET, &addr->sin_addr, buf, sizeof(buf));
-            std::string cand = buf;
-            // 优先取 192 开头的内网 IP
-            if (cand.rfind("192.", 0) == 0) { ip = cand; break; }
-            if (ip == "127.0.0.1") ip = cand;
-        }
-        freeaddrinfo(res);
-    }
-    return ip;
+// 解析当前实际使用的本机 IPv4（SDS §2.3 / §5.1）：
+// 配置里手填了合法地址就优先使用，否则交给 PickDefaultIPv4（默认路由优先，命中虚拟网卡时回退）。
+void RefreshEffectiveIp() {
+    std::string ip = TrimAscii(g_config.ip);
+    if (!ip.empty() && !IsValidIPv4(ip)) ip.clear();
+    if (ip.empty()) ip = PickDefaultIPv4();
+    g_effectiveIp = ip;
 }
 
 // 获取公网（全局单播）IPv6 地址：默认路由接口上 Preferred 的地址，
@@ -197,28 +208,163 @@ void GenerateQRCode(const std::string& text) {
             qrMatrix[y][x] = qr.getModule(x, y);
 }
 
+// 重新计算公网 IPv6 并缓存（SDS §5.5：不在 WM_PAINT 里每帧调用）
+void RefreshPublicIpv6() {
+    g_publicIpv6 = GetPublicIPv6();
+}
+
 // 根据当前模式（局域网 IPv4 / 公网 IPv6）更新二维码内容
+// 空态（SDS §5.5）：没有可用 IP 时清空 qrMatrix，绘图侧改画空态提示
 void UpdateQRCode() {
-    std::string ipv6 = GetPublicIPv6();
     std::string qrText;
-    if (g_publicMode.load() && !ipv6.empty()) {
-        qrText = "[" + ipv6 + "]:" + std::to_string(g_port.load());
+    if (g_publicMode.load() && !g_publicIpv6.empty()) {
+        qrText = "[" + g_publicIpv6 + "]:" + std::to_string(g_port.load());
+    } else if (!g_effectiveIp.empty()) {
+        qrText = g_effectiveIp + ":" + std::to_string(g_port.load());
     } else {
-        qrText = GetLocalIP() + ":" + std::to_string(g_port.load());
+        qrMatrix.clear();
+        return;
     }
     GenerateQRCode(qrText);
 }
 
-// 刷新公网状态栏：IPv6 地址 + UPnP + PCP 状态
-void UpdatePublicInfo(HWND hwnd) {
-    if (!hwnd) return;
-    std::string ipv6 = GetPublicIPv6();
-    std::string info = ipv6.empty() ? "未检测到公网 IPv6" : ("公网IPv6 " + ipv6);
-    std::string upnp = UpnpStatusText();
-    std::string pcp = PcpStatusText();
-    if (!upnp.empty()) info += " · " + upnp;
-    if (!pcp.empty()) info += " · " + pcp;
-    SetDlgItemTextA(hwnd, IDC_STATIC_INFO, info.c_str());
+// 持久化：把内存中的状态写回 config.ini（SDS §5.4，四处调用）
+bool PersistConfig() {
+    // 自动模式下 ip 必须留空，否则下次启动会被锁死在上一个网络的地址
+    g_config.ip = g_ipManual ? g_effectiveIp : "";
+    g_config.port = g_port.load();
+    g_config.intervalMs = g_refreshIntervalMs.load();
+    g_config.publicMode = g_publicMode.load();
+    return SaveConfig(g_config);
+}
+
+// 局域网连接态文案（SDS §6）
+std::string ConnectionStateText() {
+    int n = g_clientCount.load();
+    if (n == 0) return "等待手机连接";
+    if (!g_simConnected) return "手机已连接，等待 MSFS 启动";
+    return "已连接 " + std::to_string(n) + " 台，正在发送位置";
+}
+
+// 当前 g_effectiveIp 是否出现在最近一次枚举出的候选里
+bool IpInCandidates(const std::string& ip) {
+    if (ip.empty()) return false;
+    for (const NetAdapterInfo& a : g_ipCandidates) {
+        if (a.ip == ip) return true;
+    }
+    return false;
+}
+
+// 状态栏唯一出口（SDS §6）：所有对 IDC_STATIC_INFO 的写入都经过这里
+// 优先级：错误/空态 > 公网模式信息 > 局域网「IP/端口 + 连接态」
+void RenderStatusBar() {
+    if (!hMainWnd) return;
+    std::string text;
+    if (g_effectiveIp.empty()) {
+        text = "未检测到可用网卡，请在上方填写本机 IP 后点「应用」";
+    } else if (g_publicMode.load()) {
+        text = g_publicIpv6.empty() ? "未检测到公网 IPv6" : ("公网IPv6 " + g_publicIpv6);
+        std::string upnp = UpnpStatusText();
+        std::string pcp = PcpStatusText();
+        if (!upnp.empty()) text += " · " + upnp;
+        if (!pcp.empty()) text += " · " + pcp;
+        text += " · 局域网 IP " + g_effectiveIp + ":" + std::to_string(g_port.load());
+    } else {
+        text = "IP " + g_effectiveIp + ":" + std::to_string(g_port.load())
+            + " · " + ConnectionStateText();
+        // 手填值合法但不在候选列表 → 尾部追加提示
+        if (!IpInCandidates(g_effectiveIp)) text += " (本机未找到该地址)";
+    }
+    if (!g_statusPreview.empty()) text += "    " + g_statusPreview;
+    SetDlgItemTextA(hMainWnd, IDC_STATIC_INFO, text.c_str());
+}
+
+// 公网模式下禁用 IP 下拉与应用/刷新按钮（V6）
+void SetIpControlsEnabled(bool enable) {
+    BOOL on = enable ? TRUE : FALSE;
+    HWND ctrls[] = {
+        GetDlgItem(hMainWnd, IDC_COMBO_IP),
+        GetDlgItem(hMainWnd, IDC_BTN_APPLY_IP),
+        GetDlgItem(hMainWnd, IDC_BTN_REFRESH_IP)
+    };
+    for (HWND c : ctrls) {
+        if (c) EnableWindow(c, on);
+    }
+}
+
+// 枚举本机 IPv4 填充下拉框，并选中当前 g_effectiveIp
+void FillIpCombo() {
+    HWND hCombo = GetDlgItem(hMainWnd, IDC_COMBO_IP);
+    if (!hCombo) return;
+
+    SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+    g_ipCandidates = EnumerateIPv4();   // 已按 isDefault → isVirtual → ifIndex 排序
+
+    // 第 0 项固定为「自动（跟随默认路由）」，itemdata = -1；
+    // 候选从列表索引 1 起，itemdata = 候选下标（sel 一律用 CB_ADDSTRING 的返回值，天然是列表索引）
+    int autoIdx = (int)SendMessageA(hCombo, CB_ADDSTRING, 0, (LPARAM)kAutoIpLabel);
+    if (autoIdx >= 0) SendMessageW(hCombo, CB_SETITEMDATA, (WPARAM)autoIdx, (LPARAM)-1);
+
+    int sel = -1;
+    for (int i = 0; i < (int)g_ipCandidates.size(); i++) {
+        const NetAdapterInfo& a = g_ipCandidates[i];
+        std::string label = a.ip;
+        if (a.isDefault) label += a.isFallback ? "  默认(回退)" : "  默认";
+        if (!a.alias.empty()) label += "  " + a.alias;
+        if (a.isVirtual) label += " [虚拟]";
+        int idx = (int)SendMessageA(hCombo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        if (idx >= 0) {
+            SendMessageW(hCombo, CB_SETITEMDATA, (WPARAM)idx, (LPARAM)i);
+            if (g_ipManual && a.ip == g_effectiveIp) sel = idx;   // 只有手动模式才按地址回选
+        }
+    }
+    if (!g_ipManual) sel = autoIdx;     // 自动模式固定选中「自动」项
+    if (sel >= 0) SendMessageW(hCombo, CB_SETCURSEL, (WPARAM)sel, 0);
+    else SendMessageW(hCombo, CB_SETCURSEL, (WPARAM)-1, 0);
+    // 编辑框：自动模式显示「自动」标签，手动模式显示纯 IP（候选里没有也要能看见并再次应用）
+    SetWindowTextA(hCombo, (g_ipManual && !g_effectiveIp.empty())
+        ? g_effectiveIp.c_str() : kAutoIpLabel);
+    SendMessageW(hCombo, CB_SETEDITSEL, 0, MAKELPARAM(0, -1));
+}
+
+// 「应用」提交手选/手填的 IP（SDS §5.3）：
+// 校验 → 更新 g_effectiveIp → 持久化 → 重画二维码 → 公网模式重映射 → 状态栏
+void ApplyIpChange(const std::string& rawIp) {
+    std::string ip = TrimAscii(rawIp);
+
+    // 空文本或选中「自动」项 = 回到自动模式（跟随默认路由）：config.ini 里 ip 留空
+    if (ip.empty() || ip == kAutoIpLabel) {
+        g_ipManual = false;
+        g_config.ip.clear();
+        RefreshEffectiveIp();     // 重新按默认路由挑选
+        g_statusPreview.clear();
+        PersistConfig();          // 写入 ip=（空），下次换网络会自动跟随
+        FillIpCombo();            // 下拉回到「自动」项
+        UpdateQRCode();
+        if (g_publicMode.load()) UpnpStart(g_effectiveIp, g_port.load());
+        RenderStatusBar();
+        InvalidateRect(hMainWnd, NULL, TRUE);
+        return;
+    }
+
+    if (!IsValidIPv4(ip)) {
+        // 非法输入不改任何状态（V5：ini 保持不变）
+        SetDlgItemTextA(hMainWnd, IDC_STATIC_INFO,
+            "IP 无效：请填写本机网卡 IPv4（如 192.168.1.10），已忽略本次输入");
+        return;
+    }
+    g_ipManual = true;
+    g_effectiveIp = ip;
+    g_config.ip = ip;
+    g_statusPreview.clear();
+    PersistConfig();                         // 持久化点 4/4
+    UpdateQRCode();
+    if (g_publicMode.load()) {
+        // UpnpStart 内部会先用当前端口 UpnpStop 掉旧映射
+        UpnpStart(g_effectiveIp, g_port.load());
+    }
+    RenderStatusBar();
+    InvalidateRect(hMainWnd, NULL, TRUE);
 }
 
 // -------------------- SimConnect --------------------
@@ -462,7 +608,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE: {
         hMainWnd = hwnd;
         DetectSystemTheme();
-        UpdateQRCode();
 
         // 底部设置栏
         RECT rc;
@@ -470,24 +615,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int barY1 = rc.bottom - 62;
         int barY2 = rc.bottom - 34;
         HINSTANCE hInst = GetModuleHandleW(NULL);
-        // 第一行：刷新间隔 + 应用、端口 + 应用、公网使用
+        // 第一行：刷新间隔 + 应用、端口 + 应用、公网使用、IP 选择 + 应用/刷新
         CreateWindowExW(0, L"STATIC", L"刷新间隔(ms):", WS_CHILD | WS_VISIBLE,
             10, barY1 + 5, 86, 20, hwnd, (HMENU)IDC_LABEL_INTERVAL, hInst, NULL);
-        CreateWindowExW(0, L"EDIT", L"50", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+        CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
             100, barY1, 48, 24, hwnd, (HMENU)IDC_EDIT_INTERVAL, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"应用", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             152, barY1, 48, 24, hwnd, (HMENU)IDC_BTN_APPLY, hInst, NULL);
         CreateWindowExW(0, L"STATIC", L"端口:", WS_CHILD | WS_VISIBLE,
             212, barY1 + 5, 34, 20, hwnd, (HMENU)IDC_LABEL_PORT, hInst, NULL);
-        CreateWindowExW(0, L"EDIT", L"36666", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
+        CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
             250, barY1, 48, 24, hwnd, (HMENU)IDC_EDIT_PORT, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"应用", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             302, barY1, 48, 24, hwnd, (HMENU)IDC_BTN_APPLY_PORT, hInst, NULL);
         CreateWindowExW(0, L"BUTTON", L"公网使用", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             360, barY1 + 5, 130, 20, hwnd, (HMENU)IDC_CHK_PUBLIC, hInst, NULL);
+        // IP 选择（SDS §5.2 精确几何；右边界 804 < 820；h=200 是含下拉列表的总高）
+        CreateWindowExW(0, L"STATIC", L"IP:", WS_CHILD | WS_VISIBLE,
+            496, barY1 + 5, 22, 20, hwnd, (HMENU)IDC_LABEL_IP, hInst, NULL);
+        CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+            CBS_DROPDOWN,
+            520, barY1, 172, 200, hwnd, (HMENU)IDC_COMBO_IP, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"应用", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            696, barY1, 52, 24, hwnd, (HMENU)IDC_BTN_APPLY_IP, hInst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"刷新", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            752, barY1, 52, 24, hwnd, (HMENU)IDC_BTN_REFRESH_IP, hInst, NULL);
         // 第二行：IPv6 / UPnP 状态整行显示，避免挤占空间
         CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
             10, barY2 + 5, rc.right - 20, 20, hwnd, (HMENU)IDC_STATIC_INFO, hInst, NULL);
+
+        // 用已加载的配置回填初值（V4：重开后 IP/端口/间隔/公网开关全部保留）
+        SetDlgItemTextA(hwnd, IDC_EDIT_INTERVAL, std::to_string(g_config.intervalMs).c_str());
+        SetDlgItemTextA(hwnd, IDC_EDIT_PORT, std::to_string(g_config.port).c_str());
+        CheckDlgButton(hwnd, IDC_CHK_PUBLIC, g_publicMode.load() ? BST_CHECKED : BST_UNCHECKED);
 
         // 底部控件统一使用微软雅黑
         g_fontUi = CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -501,10 +661,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetDlgItem(hwnd, IDC_BTN_APPLY),
             GetDlgItem(hwnd, IDC_BTN_APPLY_PORT),
             GetDlgItem(hwnd, IDC_CHK_PUBLIC),
+            GetDlgItem(hwnd, IDC_LABEL_IP),
+            GetDlgItem(hwnd, IDC_COMBO_IP),
+            GetDlgItem(hwnd, IDC_BTN_APPLY_IP),
+            GetDlgItem(hwnd, IDC_BTN_REFRESH_IP),
             GetDlgItem(hwnd, IDC_STATIC_INFO)
         };
         for (HWND c : ctrls) {
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        }
+
+        // 候选枚举 → 选中 g_effectiveIp（已在 wWinMain 里解析）→ 生成二维码
+        FillIpCombo();
+        if (g_publicMode.load()) RefreshPublicIpv6();
+        UpdateQRCode();
+        SetIpControlsEnabled(!g_publicMode.load());   // V6：公网模式禁用 IP 控件与两个按钮
+        RenderStatusBar();
+
+        // 公网模式在启动时即按配置恢复 UPnP / PCP（V4）
+        if (g_publicMode.load()) {
+            UpnpStart(g_effectiveIp, g_port.load());
+            PcpStart(g_port.load());
         }
 
         std::thread(UDPServerThread, g_port.load()).detach();
@@ -517,17 +694,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, NULL, TRUE);
         break;
 
-    case WM_APP + 3:   // PCP 创建/续期/删除结果刷新（与 pcp_mapping.cpp 的 WM_APP_PCP_UPDATE 一致）
-        if (g_publicMode.load())
-            UpdatePublicInfo(hwnd);
-        else
-            SetDlgItemTextA(hwnd, IDC_STATIC_INFO, PcpStatusText().c_str());
+    case WM_APP_PCP_UPDATE:   // PCP 创建/续期/删除结果刷新（与 pcp_mapping.cpp 一致）
+        RenderStatusBar();
+        break;
+
+    case WM_APP_UPNP_UPDATE:  // UPnP 后台结果（SDS §4.4）：只刷新状态栏，不重绘整窗
+        RenderStatusBar();
         break;
 
     case WM_COMMAND:
     {
         int id = LOWORD(wParam);
-        if (HIWORD(wParam) == BN_CLICKED) {
+        int code = HIWORD(wParam);
+
+        // 先按通知码分流（SDS §5.3）：BN_CLICKED = 按钮，CBN_SELCHANGE = IP 下拉
+        if (code == BN_CLICKED) {
             if (id == IDC_BTN_APPLY) {
                 char buf[32] = { 0 };
                 GetDlgItemTextA(hwnd, IDC_EDIT_INTERVAL, buf, sizeof(buf));
@@ -535,6 +716,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (v < 5) v = 5;
                 if (v > 5000) v = 5000;
                 g_refreshIntervalMs = v;
+                SetDlgItemTextA(hwnd, IDC_EDIT_INTERVAL, std::to_string(v).c_str());
+                PersistConfig();                       // 持久化点 1/4：间隔
                 InvalidateRect(hwnd, NULL, TRUE);
             }
             else if (id == IDC_BTN_APPLY_PORT) {
@@ -543,38 +726,80 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int port = atoi(buf);
                 if (port < 1 || port > 65535) port = g_port.load();
 
-                // 端口变更：重启 UDP 监听、更新二维码、公网模式重新 UPnP 映射
-                if (port != g_port.load()) {
+                // 端口变更：先用旧端口删映射，再改 g_port，最后重启监听/重映射（SDS §5.4 顺序修正）
+                int oldPort = g_port.load();
+                bool wasPublic = g_publicMode.load();
+                if (port != oldPort) {
+                    if (wasPublic) UpnpStop(oldPort);
                     g_port = port;
                     RestartUDPServer(port);
-                    if (IsDlgButtonChecked(hwnd, IDC_CHK_PUBLIC) == BST_CHECKED) {
-                        UpnpStop();
-                        UpnpStart(GetLocalIP(), port);
+                    if (wasPublic) {
+                        UpnpStart(g_effectiveIp, port);
                         PcpStop();
                         PcpStart(port);
-                        UpdatePublicInfo(hwnd);
                     }
                     UpdateQRCode();
                 }
+                PersistConfig();                       // 持久化点 2/4：端口
+                RenderStatusBar();
                 InvalidateRect(hwnd, NULL, TRUE);
             }
             else if (id == IDC_CHK_PUBLIC) {
                 bool on = IsDlgButtonChecked(hwnd, IDC_CHK_PUBLIC) == BST_CHECKED;
                 g_publicMode = on;
+                SetIpControlsEnabled(!on);             // V6：公网模式下禁用 IP 控件与两个按钮
                 if (on) {
-                    UpnpStart(GetLocalIP(), g_port.load());
+                    RefreshPublicIpv6();
+                    UpnpStart(g_effectiveIp, g_port.load());
                     PcpStart(g_port.load());
-                    UpdatePublicInfo(hwnd);
                 }
                 else {
-                    UpnpStop();
+                    UpnpStop(g_port.load());
                     SetDlgItemTextA(hwnd, IDC_STATIC_INFO, "正在移除 PCP 映射...");
                     UpdateWindow(hwnd);
                     PcpStop();   // 同步等待删除结果，结果通过 WM_APP_PCP_UPDATE 显示
                 }
+                PersistConfig();                       // 持久化点 3/4：公网开关
                 UpdateQRCode();
+                RenderStatusBar();
                 InvalidateRect(hwnd, NULL, TRUE);
             }
+            else if (id == IDC_BTN_APPLY_IP) {
+                char buf[128] = { 0 };
+                GetDlgItemTextA(hwnd, IDC_COMBO_IP, buf, sizeof(buf));
+                ApplyIpChange(buf);                    // 内部含持久化点 4/4：IP
+            }
+            else if (id == IDC_BTN_REFRESH_IP) {
+                // 手动重扫网卡：自动模式下重新按默认路由挑选，再刷新下拉/二维码/状态栏
+                RefreshEffectiveIp();
+                FillIpCombo();
+                UpdateQRCode();
+                RenderStatusBar();
+                InvalidateRect(hwnd, NULL, TRUE);
+            }
+        }
+        else if (code == CBN_SELCHANGE && id == IDC_COMBO_IP) {
+            // 下拉选择只更新状态栏预览，不重映射；点「应用」才提交
+            HWND hCombo = GetDlgItem(hwnd, IDC_COMBO_IP);
+            int sel = (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0);
+            // itemdata：-1 = 「自动」项，>=0 = 候选下标，-2 = 无选中（正在手输）
+            int ci = (sel >= 0)
+                ? (int)SendMessageW(hCombo, CB_GETITEMDATA, (WPARAM)sel, 0)
+                : -2;
+            if (ci == -1) {
+                // 回到自动模式：编辑框显示「自动」标签，「应用」按该标签识别
+                SetWindowTextA(hCombo, kAutoIpLabel);
+                g_statusPreview = "自动：跟随默认路由（当前 " + g_effectiveIp + "），点「应用」生效";
+            }
+            else if (ci >= 0 && ci < (int)g_ipCandidates.size()) {
+                std::string ip = g_ipCandidates[ci].ip;
+                if (!ip.empty()) {
+                    // 编辑框只留纯 IP，「应用」直接读取即可
+                    SetWindowTextA(hCombo, ip.c_str());
+                    g_statusPreview = "已选择 " + ip + "，点「应用」生效";
+                }
+            }
+            RenderStatusBar();
         }
         break;
     }
@@ -675,6 +900,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         {
             // -------------------- 二维码和右侧信息居中（游戏未启动时也显示二维码） --------------------
             int qrSize = (int)qrMatrix.size();
+
+            if (qrSize == 0) {
+                // 空态（SDS §5.5）：不画二维码白色卡片与右侧卡片，只在内容区居中提示
+                HFONT hFontEmpty = CreateFont(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"微软雅黑");
+                HFONT oldFontEmpty = (HFONT)SelectObject(memDC, hFontEmpty);
+                SetBkMode(memDC, TRANSPARENT);
+                SetTextColor(memDC, g_darkMode ? RGB(220, 220, 220) : RGB(0, 0, 0));
+                RECT hintRect = contentRect;
+                hintRect.left = 20;
+                hintRect.right = rect.right - 40;
+                DrawTextA(memDC, "未检测到可用网卡，请手动填写 IP", -1, &hintRect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(memDC, oldFontEmpty);
+                DeleteObject(hFontEmpty);
+            }
+            else {
             // 二维码模块数随内容变长（公网 IPv6 二维码更大），按大小自适应缩放，避免超出窗口
             int scale = 8;
             if (qrSize > 40) scale = 5;
@@ -747,20 +990,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // -------------------- 二维码下方注释 --------------------
             std::stringstream note;
             if (g_publicMode.load()) {
-                std::string ipv6 = GetPublicIPv6();
-                if (!ipv6.empty()) {
+                if (!g_publicIpv6.empty()) {
                     note << "通过MSFS-SimConnect手机端连接\n"
                         << "(公网 IPv6，蜂窝网络也可用)\n"
-                        << "IPv6: [" << ipv6 << "] 端口: " << g_port.load();
+                        << "IPv6: [" << g_publicIpv6 << "] 端口: " << g_port.load();
                 } else {
                     note << "通过MSFS-SimConnect手机端连接\n"
                         << "(未检测到公网 IPv6，仍为局域网)\n"
-                        << "IP: " << GetLocalIP() << " 端口: " << g_port.load();
+                        << "IP: " << g_effectiveIp << " 端口: " << g_port.load();
                 }
             } else {
                 note << "通过MSFS-SimConnect手机端连接\n"
                     << "(需要在同一个局域网内)\n"
-                    << "IP: " << GetLocalIP() << " 端口: " << g_port.load();
+                    << "IP: " << g_effectiveIp << " 端口: " << g_port.load();
             }
 
             HFONT hFontNote = CreateFont(18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -892,6 +1134,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DeleteObject(hFontStatus);
             DeleteObject(hFontAPI);
             DeleteObject(hFontData);
+            }   // else（qrSize > 0）
         }
 
         // -------------------- 绘制边框 --------------------
@@ -977,7 +1220,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY:
         running = false;
-        UpnpStop(); // 关闭软件时自动取消 UPnP 映射
+        UpnpStop(g_port.load()); // 关闭软件时用当前端口取消 UPnP 映射（SDS §4.3）
         PcpStop();  // 关闭软件时尽力删除 PCP 放行
         {
             std::lock_guard<std::mutex> lock(sockMutex);
@@ -1011,6 +1254,15 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     wc.hIcon = hIconGlobal;
     RegisterClassW(&wc);
 
+    // 读配置并在 CreateWindowExW 之前解析实际使用的本机 IP（SDS §5.1），
+    // 保证 WM_CREATE 里 FillIpCombo / UpdateQRCode 拿到的已是有效值
+    g_config = LoadConfig();
+    g_ipManual = !g_config.ip.empty();   // ip 非空 = 手动指定；空 = 自动跟随默认路由
+    g_port = g_config.port;
+    g_refreshIntervalMs = g_config.intervalMs;
+    g_publicMode = g_config.publicMode;
+    RefreshEffectiveIp();
+
     HWND hwnd = CreateWindowExW(
         0, L"MSFSSimConnectWin", L"MSFS-SimConnect 电脑端 (未连接)",
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -1035,6 +1287,10 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
 
     MSG msg;
     while (GetMessage(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessage(&msg); }
+
+    // 兜底：确保 UPnP 后台线程一定被 join。静态 std::thread 若析构时仍 joinable 会 std::terminate，
+    // 正常关窗路径已在 WM_DESTROY 里 UpnpStop 过，这里重复调用是幂等的。
+    UpnpStop(g_port.load());
 
     WSACleanup();
     if (hIconGlobal) DestroyIcon(hIconGlobal);
